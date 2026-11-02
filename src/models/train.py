@@ -1,8 +1,9 @@
 """
 src/models/train.py
 
-Train multiple models, optimize decision threshold for business cost matrix,
-evaluate with full metrics, and save the best model + preprocessor.
+Train multiple models, optimize decision threshold for business cost matrix on
+out-of-fold predictions, evaluate once on the test set, and save the best model +
+preprocessor.
 """
 
 import logging
@@ -11,7 +12,9 @@ from pathlib import Path
 import joblib
 import numpy as np
 from imblearn.over_sampling import SMOTE
+from imblearn.pipeline import Pipeline as ImbPipeline
 from lightgbm import LGBMClassifier
+from sklearn.base import clone
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     average_precision_score,
@@ -20,7 +23,7 @@ from sklearn.metrics import (
     roc_auc_score,
     roc_curve,
 )
-from sklearn.model_selection import StratifiedKFold, cross_val_score
+from sklearn.model_selection import StratifiedKFold
 from xgboost import XGBClassifier
 
 logger = logging.getLogger(__name__)
@@ -79,54 +82,96 @@ def get_models(config: dict) -> dict:
 
 
 # ─────────────────────────────────────────────
+# Business value
+# ─────────────────────────────────────────────
+
+
+def business_value(tp: int, fp: int, config: dict, retention_rate=None) -> dict:
+    """
+    Net value of contacting (tp + fp) customers.
+
+    Only the share of contacted churners who actually stay is revenue saved.
+    retention_success_rate is an assumption, not something this dataset measures.
+    """
+    business = config["business"]
+    if retention_rate is None:
+        retention_rate = business["retention_success_rate"]
+
+    avg_clv = business["avg_monthly_revenue"] * business["avg_clv_months"]
+    revenue_saved = tp * retention_rate * avg_clv
+    retention_cost = (tp + fp) * business["cost_false_positive"]
+    return {
+        "revenue_saved_usd": float(revenue_saved),
+        "retention_cost_usd": float(retention_cost),
+        "net_value_usd": float(revenue_saved - retention_cost),
+    }
+
+
+def retention_sensitivity(tp: int, fp: int, fn: int, tn: int, config: dict) -> dict:
+    """
+    Net value across retention_success_rate assumptions, at a fixed threshold.
+
+    Includes the contact-everyone policy, which needs no model, so the value the
+    model adds over the trivial alternative is visible at every rate.
+    """
+    business = config["business"]
+    avg_clv = business["avg_monthly_revenue"] * business["avg_clv_months"]
+    rows = []
+    for rate in business["retention_sensitivity_rates"]:
+        model_net = business_value(tp, fp, config, rate)["net_value_usd"]
+        contact_all_net = business_value(tp + fn, fp + tn, config, rate)[
+            "net_value_usd"
+        ]
+        rows.append(
+            {
+                "retention_success_rate": rate,
+                "net_value_usd": model_net,
+                "contact_all_net_value_usd": contact_all_net,
+                "value_over_contact_all_usd": model_net - contact_all_net,
+            }
+        )
+    break_even = (
+        (tp + fp) * business["cost_false_positive"] / (tp * avg_clv) if tp > 0 else None
+    )
+    return {"break_even_retention_rate": break_even, "rates": rows}
+
+
+# ─────────────────────────────────────────────
 # Full evaluation report
 # ─────────────────────────────────────────────
 
 
-def evaluate_model(
-    model,
-    X_train,
-    y_train,
-    X_test,
-    y_test,
-    config: dict,
-    threshold: float | None = None,
-) -> dict:
-    """Returns a full dict of metrics for one model."""
+def evaluate_model(model, X_test, y_test, threshold: float, config: dict) -> dict:
+    """
+    Returns a full dict of metrics for one model at an already-chosen threshold.
+
+    threshold is required: it must come from training data, because tuning it
+    here would use the test labels.
+    """
     y_prob = model.predict_proba(X_test)[:, 1]
-
-    cost_fn = config["business"]["cost_false_negative"]
-    cost_fp = config["business"]["cost_false_positive"]
-
-    if threshold is None:
-        threshold, _ = optimize_threshold(y_test, y_prob, cost_fn, cost_fp)
 
     y_pred = (y_prob >= threshold).astype(int)
     tn, fp, fn, tp = confusion_matrix(y_test, y_pred).ravel()
 
+    # Recall at the default threshold, as the comparison point for tuning
+    _, _, fn_default, tp_default = confusion_matrix(
+        y_test, (y_prob >= 0.5).astype(int)
+    ).ravel()
+
     # Business impact calculations
     actual_churners = y_test.sum()
-    caught_churners = tp
-    missed_churners = fn
-    false_alarms = fp
-
-    avg_clv = (
-        config["business"]["avg_monthly_revenue"] * config["business"]["avg_clv_months"]
-    )
-    revenue_saved = caught_churners * avg_clv
-    retention_cost = (caught_churners + false_alarms) * config["business"][
-        "cost_false_positive"
-    ]
-    net_value = revenue_saved - retention_cost
+    value = business_value(tp, fp, config)
 
     return {
         # Standard ML metrics
-        "roc_auc": roc_auc_score(y_test, y_prob),
-        "avg_precision": average_precision_score(y_test, y_prob),
-        "threshold": threshold,
-        "precision": tp / (tp + fp) if (tp + fp) > 0 else 0,
-        "recall": tp / (tp + fn) if (tp + fn) > 0 else 0,
-        "f1": 2 * tp / (2 * tp + fp + fn) if (2 * tp + fp + fn) > 0 else 0,
+        "roc_auc": float(roc_auc_score(y_test, y_prob)),
+        "avg_precision": float(average_precision_score(y_test, y_prob)),
+        "threshold": float(threshold),
+        "precision": float(tp / (tp + fp)) if (tp + fp) > 0 else 0.0,
+        "recall": float(tp / (tp + fn)) if (tp + fn) > 0 else 0.0,
+        "recall_at_default_threshold": float(tp_default / (tp_default + fn_default)),
+        "f1": float(2 * tp / (2 * tp + fp + fn)) if (2 * tp + fp + fn) > 0 else 0.0,
+        "flagged_share": float((tp + fp) / len(y_pred)),
         # Confusion matrix
         "tp": int(tp),
         "fp": int(fp),
@@ -134,12 +179,12 @@ def evaluate_model(
         "tn": int(tn),
         # Business impact
         "actual_churners": int(actual_churners),
-        "caught_churners": int(caught_churners),
-        "missed_churners": int(missed_churners),
-        "false_alarms": int(false_alarms),
-        "revenue_saved_usd": float(revenue_saved),
-        "retention_cost_usd": float(retention_cost),
-        "net_value_usd": float(net_value),
+        "caught_churners": int(tp),
+        "missed_churners": int(fn),
+        "false_alarms": int(fp),
+        "retention_success_rate": config["business"]["retention_success_rate"],
+        **value,
+        "retention_sensitivity": retention_sensitivity(tp, fp, fn, tn, config),
         # Curves (for dashboard plotting)
         "roc_curve": roc_curve(y_test, y_prob),
         "pr_curve": precision_recall_curve(y_test, y_prob),
@@ -151,6 +196,42 @@ def evaluate_model(
 # ─────────────────────────────────────────────
 
 
+def build_pipeline(model, config: dict) -> ImbPipeline:
+    """Wrap a model so SMOTE is refit on the training part of every CV fold."""
+    steps = []
+    if config["training"]["use_smote"]:
+        steps.append(
+            (
+                "smote",
+                SMOTE(
+                    sampling_strategy=config["training"]["smote_sampling_strategy"],
+                    random_state=42,
+                ),
+            )
+        )
+    steps.append(("clf", model))
+    return ImbPipeline(steps)
+
+
+def out_of_fold_predictions(pipeline, X, y, cv) -> tuple[np.ndarray, list[float]]:
+    """
+    Score each training row with a model that never saw it.
+
+    Returns the out-of-fold probabilities and the AUC of each fold. Validation
+    folds hold only real rows, since the pipeline resamples just the fold's
+    training part.
+    """
+    y = np.asarray(y)
+    oof = np.zeros(len(y), dtype=float)
+    fold_aucs = []
+    for fit_idx, val_idx in cv.split(X, y):
+        fold_pipeline = clone(pipeline)
+        fold_pipeline.fit(X[fit_idx], y[fit_idx])
+        oof[val_idx] = fold_pipeline.predict_proba(X[val_idx])[:, 1]
+        fold_aucs.append(roc_auc_score(y[val_idx], oof[val_idx]))
+    return oof, fold_aucs
+
+
 def train_all_models(
     X_train,
     y_train,
@@ -158,54 +239,43 @@ def train_all_models(
     y_test,
     config: dict,
     feature_names: list[str],
-) -> tuple[object, dict, dict]:
+) -> tuple[object, str, dict]:
     """
-    Train all models, compare CV AUC, return best model + all results.
+    Train all models and return the best one + all results.
+
+    The threshold and the model choice both come from out-of-fold predictions
+    on the training set. The test set is only scored afterwards, once per model.
     """
     models = get_models(config)
     results = {}
+    fitted = {}
     cv = StratifiedKFold(
         n_splits=config["training"]["cv_folds"], shuffle=True, random_state=42
     )
-
-    # SMOTE: only applied to training data, never test
-    if config["training"]["use_smote"]:
-        logger.info("Applying SMOTE to training set...")
-        smote = SMOTE(
-            sampling_strategy=config["training"]["smote_sampling_strategy"],
-            random_state=42,
-        )
-        X_train_res, y_train_res = smote.fit_resample(X_train, y_train)
-        logger.info(f"SMOTE: {y_train.sum()} → {y_train_res.sum()} minority samples")
-    else:
-        X_train_res, y_train_res = X_train, y_train
-
-    best_model_name = None
-    best_auc = -1
+    cost_fn = config["business"]["cost_false_negative"]
+    cost_fp = config["business"]["cost_false_positive"]
 
     for name, model in models.items():
         logger.info(f"\nTraining {name}...")
+        pipeline = build_pipeline(model, config)
 
-        # Cross-validated AUC on training set
-        cv_scores = cross_val_score(
-            model,
-            X_train_res,
-            y_train_res,
-            cv=cv,
-            scoring="roc_auc",
-            n_jobs=-1,
-        )
-        logger.info(f"  CV AUC: {cv_scores.mean():.4f} ± {cv_scores.std():.4f}")
+        oof_prob, fold_aucs = out_of_fold_predictions(pipeline, X_train, y_train, cv)
+        cv_auc_mean = float(np.mean(fold_aucs))
+        cv_auc_std = float(np.std(fold_aucs))
+        logger.info(f"  CV AUC: {cv_auc_mean:.4f} ± {cv_auc_std:.4f}")
 
-        # Final fit on full resampled training set
-        model.fit(X_train_res, y_train_res)
+        threshold, _ = optimize_threshold(y_train, oof_prob, cost_fn, cost_fp)
+
+        # Final fit on the full training set; SMOTE resamples inside fit only.
+        # The bare classifier is what the API and SHAP explainer load.
+        pipeline.fit(X_train, np.asarray(y_train))
+        fitted[name] = pipeline.named_steps["clf"]
 
         # Evaluate on held-out test set (no SMOTE applied here)
-        metrics = evaluate_model(
-            model, X_train_res, y_train_res, X_test, y_test, config
-        )
-        metrics["cv_auc_mean"] = cv_scores.mean()
-        metrics["cv_auc_std"] = cv_scores.std()
+        metrics = evaluate_model(fitted[name], X_test, y_test, threshold, config)
+        metrics["cv_auc_mean"] = cv_auc_mean
+        metrics["cv_auc_std"] = cv_auc_std
+        metrics["cv_test_auc_gap"] = cv_auc_mean - metrics["roc_auc"]
         results[name] = metrics
 
         logger.info(
@@ -215,13 +285,12 @@ def train_all_models(
             f"Net value: ${metrics['net_value_usd']:,.0f}"
         )
 
-        if metrics["roc_auc"] > best_auc:
-            best_auc = metrics["roc_auc"]
-            best_model_name = name
-            best_model = model
-
-    logger.info(f"\n🏆 Best model: {best_model_name} (AUC={best_auc:.4f})")
-    return best_model, best_model_name, results
+    best_model_name = max(results, key=lambda name: results[name]["cv_auc_mean"])
+    logger.info(
+        f"\n🏆 Best model: {best_model_name} "
+        f"(CV AUC={results[best_model_name]['cv_auc_mean']:.4f})"
+    )
+    return fitted[best_model_name], best_model_name, results
 
 
 def save_artifacts(model, preprocessor, feature_names, config, engineer=None):

@@ -115,6 +115,17 @@ def main():
     logger.info(f"Revenue saved    : ${best['revenue_saved_usd']:>10,.0f}")
     logger.info(f"Retention cost   : ${best['retention_cost_usd']:>10,.0f}")
     logger.info(f"Net value        : ${best['net_value_usd']:>10,.0f}")
+    logger.info(f"CV-to-test gap   : {best['cv_test_auc_gap']:.4f}")
+    logger.info(
+        f"Net value at the assumed "
+        f"{best['retention_success_rate']:.0%} retention success rate:"
+    )
+    for row in best["retention_sensitivity"]["rates"]:
+        logger.info(
+            f"  retention {row['retention_success_rate']:>4.0%}: "
+            f"model ${row['net_value_usd']:>10,.0f} | "
+            f"contact everyone ${row['contact_all_net_value_usd']:>10,.0f}"
+        )
     logger.info("=" * 60)
 
 

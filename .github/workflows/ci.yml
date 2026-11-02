@@ -31,13 +31,13 @@ jobs:
         run: pip install ruff==0.16.8 black==26.10.1 isort==9.0.2
 
       - name: Ruff (linting)
-        run: ruff check src/ tests/ train_pipeline.py
+        run: ruff check src/ tests/ scripts/ train_pipeline.py
 
       - name: Black (formatting check)
-        run: black --check src/ tests/ train_pipeline.py
+        run: black --check src/ tests/ scripts/ train_pipeline.py
 
       - name: isort (import order)
-        run: isort --profile black --check-only src/ tests/ train_pipeline.py
+        run: isort --profile black --check-only src/ tests/ scripts/ train_pipeline.py
 
   # ──────────────────────────────────────────────────────────────
   # Job 2: Unit tests
@@ -129,8 +129,17 @@ jobs:
               failures.append(f"ROC-AUC {m['roc_auc']:.4f} < 0.80 minimum")
           if m["recall"] < 0.75:
               failures.append(f"Recall {m['recall']:.4f} < 0.75 minimum")
-          if m["net_value_usd"] < 400_000:
-              failures.append(f"Net value ${m['net_value_usd']:,.0f} < $400,000 minimum")
+          # Must beat the no-model policy of contacting every customer
+          rate = m["retention_success_rate"]
+          row = next(
+              r for r in m["retention_sensitivity"]["rates"]
+              if r["retention_success_rate"] == rate
+          )
+          if m["net_value_usd"] <= row["contact_all_net_value_usd"]:
+              failures.append(
+                  f"Net value ${m['net_value_usd']:,.0f} does not beat contacting "
+                  f"everyone (${row['contact_all_net_value_usd']:,.0f}) at {rate:.0%} retention"
+              )
 
           if failures:
               print("\n❌ Quality gate FAILED:")

@@ -153,7 +153,7 @@ function BusinessTab({ data, loading, error }) {
       <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 14 }}>
         <Kpi loading={loading} label="Revenue Saved"   icon="💰" color={C.green}
              value={m ? fmt$(m.revenue_saved_usd) : "-"}
-             sub={m ? `${m.caught_churners} churners caught` : ""} />
+             sub={m ? `${m.caught_churners} caught, ${(m.retention_success_rate * 100).toFixed(0)}% assumed retained` : ""} />
         <Kpi loading={loading} label="Retention Cost"  icon="📬" color={C.amber}
              value={m ? fmt$(m.retention_cost_usd) : "-"}
              sub="@ $20 per outreach" />
@@ -327,7 +327,7 @@ function PerformanceTab({ data, loading, error }) {
           </div>
         )}
         <div style={{ marginTop: 12, padding: "10px 14px", background: C.accentSoft, borderRadius: 8, fontSize: 12, color: C.muted }}>
-          Threshold is optimized for cost matrix (FN=$500 / FP=$20), not the default 0.5.
+          Threshold is optimized on out-of-fold training predictions for cost matrix (FN=$500 / FP=$20), not the default 0.5.
           This shifts recall from ~80% → ~99% at the cost of precision.
         </div>
       </Card>
