@@ -4,23 +4,68 @@
     "LogisticRegression": {
       "roc_auc": 0.8458136350719471,
       "avg_precision": 0.6571633903872733,
-      "threshold": 0.13037974683544304,
-      "precision": 0.3631889763779528,
+      "threshold": 0.11012658227848102,
+      "precision": 0.354126679462572,
       "recall": 0.9866310160427807,
-      "f1": 0.5309352517985612,
+      "recall_at_default_threshold": 0.7967914438502673,
+      "f1": 0.5211864406779662,
+      "flagged_share": 0.7395315826827538,
       "tp": 369,
-      "fp": 647,
+      "fp": 673,
       "fn": 5,
-      "tn": 388,
+      "tn": 362,
       "actual_churners": 374,
       "caught_churners": 369,
       "missed_churners": 5,
-      "false_alarms": 647,
-      "revenue_saved_usd": 575640.0,
-      "retention_cost_usd": 20320.0,
-      "net_value_usd": 555320.0,
-      "cv_auc_mean": 0.8514872625351689,
-      "cv_auc_std": 0.006850911802393673
+      "false_alarms": 673,
+      "retention_success_rate": 0.3,
+      "revenue_saved_usd": 172692.0,
+      "retention_cost_usd": 20840.0,
+      "net_value_usd": 151852.0,
+      "retention_sensitivity": {
+        "break_even_retention_rate": 0.03620318254464596,
+        "rates": [
+          {
+            "retention_success_rate": 0.1,
+            "net_value_usd": 36724.0,
+            "contact_all_net_value_usd": 30164.0,
+            "value_over_contact_all_usd": 6560.0
+          },
+          {
+            "retention_success_rate": 0.2,
+            "net_value_usd": 94288.0,
+            "contact_all_net_value_usd": 88508.0,
+            "value_over_contact_all_usd": 5780.0
+          },
+          {
+            "retention_success_rate": 0.3,
+            "net_value_usd": 151852.0,
+            "contact_all_net_value_usd": 146852.0,
+            "value_over_contact_all_usd": 5000.0
+          },
+          {
+            "retention_success_rate": 0.5,
+            "net_value_usd": 266980.0,
+            "contact_all_net_value_usd": 263540.0,
+            "value_over_contact_all_usd": 3440.0
+          },
+          {
+            "retention_success_rate": 0.7,
+            "net_value_usd": 382108.0,
+            "contact_all_net_value_usd": 380228.0,
+            "value_over_contact_all_usd": 1880.0
+          },
+          {
+            "retention_success_rate": 1.0,
+            "net_value_usd": 554800.0,
+            "contact_all_net_value_usd": 555260.0,
+            "value_over_contact_all_usd": -460.0
+          }
+        ]
+      },
+      "cv_auc_mean": 0.8471140221692816,
+      "cv_auc_std": 0.012439089713395846,
+      "cv_test_auc_gap": 0.0013003870973344878
     },
     "XGBoost": {
       "roc_auc": 0.8381229171510503,
@@ -28,7 +73,9 @@
       "threshold": 0.1,
       "precision": 0.3698770491803279,
       "recall": 0.9652406417112299,
+      "recall_at_default_threshold": 0.7700534759358288,
       "f1": 0.5348148148148149,
+      "flagged_share": 0.6926898509581263,
       "tp": 361,
       "fp": 615,
       "fn": 13,
@@ -37,11 +84,54 @@
       "caught_churners": 361,
       "missed_churners": 13,
       "false_alarms": 615,
-      "revenue_saved_usd": 563160.0,
+      "retention_success_rate": 0.3,
+      "revenue_saved_usd": 168948.0,
       "retention_cost_usd": 19520.0,
-      "net_value_usd": 543640.0,
-      "cv_auc_mean": 0.8804644924956445,
-      "cv_auc_std": 0.005956524671137599
+      "net_value_usd": 149428.0,
+      "retention_sensitivity": {
+        "break_even_retention_rate": 0.03466155266709283,
+        "rates": [
+          {
+            "retention_success_rate": 0.1,
+            "net_value_usd": 36796.0,
+            "contact_all_net_value_usd": 30164.0,
+            "value_over_contact_all_usd": 6632.0
+          },
+          {
+            "retention_success_rate": 0.2,
+            "net_value_usd": 93112.0,
+            "contact_all_net_value_usd": 88508.0,
+            "value_over_contact_all_usd": 4604.0
+          },
+          {
+            "retention_success_rate": 0.3,
+            "net_value_usd": 149428.0,
+            "contact_all_net_value_usd": 146852.0,
+            "value_over_contact_all_usd": 2576.0
+          },
+          {
+            "retention_success_rate": 0.5,
+            "net_value_usd": 262060.0,
+            "contact_all_net_value_usd": 263540.0,
+            "value_over_contact_all_usd": -1480.0
+          },
+          {
+            "retention_success_rate": 0.7,
+            "net_value_usd": 374692.0,
+            "contact_all_net_value_usd": 380228.0,
+            "value_over_contact_all_usd": -5536.0
+          },
+          {
+            "retention_success_rate": 1.0,
+            "net_value_usd": 543640.0,
+            "contact_all_net_value_usd": 555260.0,
+            "value_over_contact_all_usd": -11620.0
+          }
+        ]
+      },
+      "cv_auc_mean": 0.8417205432412309,
+      "cv_auc_std": 0.01024010709165612,
+      "cv_test_auc_gap": 0.003597626090180661
     },
     "LightGBM": {
       "roc_auc": 0.8322160221137204,
@@ -49,7 +139,9 @@
       "threshold": 0.1,
       "precision": 0.37619553666312433,
       "recall": 0.946524064171123,
+      "recall_at_default_threshold": 0.7299465240641712,
       "f1": 0.538403041825095,
+      "flagged_share": 0.6678495386799148,
       "tp": 354,
       "fp": 587,
       "fn": 20,
@@ -58,11 +150,54 @@
       "caught_churners": 354,
       "missed_churners": 20,
       "false_alarms": 587,
-      "revenue_saved_usd": 552240.0,
+      "retention_success_rate": 0.3,
+      "revenue_saved_usd": 165672.0,
       "retention_cost_usd": 18820.0,
-      "net_value_usd": 533420.0,
-      "cv_auc_mean": 0.8799314141153355,
-      "cv_auc_std": 0.0033940716060085574
+      "net_value_usd": 146852.0,
+      "retention_sensitivity": {
+        "break_even_retention_rate": 0.03407938577430103,
+        "rates": [
+          {
+            "retention_success_rate": 0.1,
+            "net_value_usd": 36404.0,
+            "contact_all_net_value_usd": 30164.0,
+            "value_over_contact_all_usd": 6240.0
+          },
+          {
+            "retention_success_rate": 0.2,
+            "net_value_usd": 91628.0,
+            "contact_all_net_value_usd": 88508.0,
+            "value_over_contact_all_usd": 3120.0
+          },
+          {
+            "retention_success_rate": 0.3,
+            "net_value_usd": 146852.0,
+            "contact_all_net_value_usd": 146852.0,
+            "value_over_contact_all_usd": 0.0
+          },
+          {
+            "retention_success_rate": 0.5,
+            "net_value_usd": 257300.0,
+            "contact_all_net_value_usd": 263540.0,
+            "value_over_contact_all_usd": -6240.0
+          },
+          {
+            "retention_success_rate": 0.7,
+            "net_value_usd": 367748.0,
+            "contact_all_net_value_usd": 380228.0,
+            "value_over_contact_all_usd": -12480.0
+          },
+          {
+            "retention_success_rate": 1.0,
+            "net_value_usd": 533420.0,
+            "contact_all_net_value_usd": 555260.0,
+            "value_over_contact_all_usd": -21840.0
+          }
+        ]
+      },
+      "cv_auc_mean": 0.8377262166045387,
+      "cv_auc_std": 0.008405699649796854,
+      "cv_test_auc_gap": 0.005510194490818354
     }
   }
 }

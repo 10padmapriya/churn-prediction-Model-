@@ -1,25 +1,56 @@
 # Churn Prediction + Business Impact Dashboard
 
-![CI](https://github.com/your-username/churn-predictor/actions/workflows/ci.yml/badge.svg)
+![CI](https://github.com/10padmapriya/churn-prediction-Model/actions/workflows/ci.yml/badge.svg)
 ![Python](https://img.shields.io/badge/python-3.12-blue)
-![Tests](https://img.shields.io/badge/tests-58%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-68%20passing-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 An end-to-end ML system that predicts customer churn using **cost-sensitive classification**, served by a **FastAPI backend** with a **React dashboard** showing live business impact in dollar terms.
 
-> **Interview answer:** "I framed churn as a cost-sensitive problem — a missed churner costs $500 in lost CLV while a false alarm costs $20 in retention spend. I optimized the decision threshold for that asymmetric cost matrix, shifting recall from 80% to 99% with $555K net value on the test set."
+> **Summary:** Churn is framed as a cost-sensitive problem: a missed churner costs $500 and a false alarm costs $20. The decision threshold is tuned for that cost matrix on out-of-fold training predictions and applied once to the test set, which moves recall from 80% to 99%. At an assumed 30% retention success rate, net value on the 1,409 test customers is about $152K. Contacting everyone would earn about $147K, so the threshold adds only about $5K at these costs.
 
 ---
 
 ## Results
 
-| Model | CV AUC | Test AUC | Recall | Net Value |
-|---|---|---|---|---|
-| **Logistic Regression** ⭐ | 0.852 | **0.846** | **98.7%** | **$555K** |
-| XGBoost | 0.880 | 0.836 | 96.5% | $543K |
-| LightGBM | 0.880 | 0.831 | 94.1% | $530K |
+The model is selected on CV AUC. Each threshold comes from out-of-fold training predictions, and the test set (1,409 customers) is scored once per model.
 
-> XGBoost has higher CV AUC but a 0.044 gap to holdout — Logistic Regression generalises best (gap: 0.006) and is better calibrated for CLV estimation.
+| Model | CV AUC (5-fold) | Test AUC | CV-to-test gap | Threshold | Recall | Precision | Net value* |
+|---|---|---|---|---|---|---|---|
+| **Logistic Regression** ⭐ | **0.847 ± 0.012** | **0.846** | **0.001** | **0.110** | **98.7%** | **35.4%** | **$151,852** |
+| XGBoost | 0.842 ± 0.010 | 0.838 | 0.004 | 0.100 | 96.5% | 37.0% | $149,428 |
+| LightGBM | 0.838 ± 0.008 | 0.832 | 0.006 | 0.100 | 94.7% | 37.6% | $146,852 |
+
+\*At an assumed `retention_success_rate` of 30%. This dataset cannot measure that rate.
+
+The CV differences are within one fold standard deviation, so Logistic Regression's lead is not decisive. The XGBoost and LightGBM thresholds sit on the search grid's 0.10 floor.
+
+### Net value depends on the retention assumption
+
+Logistic Regression on the test set at a fixed threshold of 0.110:
+
+| Retention success rate | Model net value | Contact everyone | Model minus contact everyone |
+|---|---|---|---|
+| 10% | $36,724 | $30,164 | $6,560 |
+| 20% | $94,288 | $88,508 | $5,780 |
+| **30% (assumed)** | **$151,852** | **$146,852** | **$5,000** |
+| 50% | $266,980 | $263,540 | $3,440 |
+| 70% | $382,108 | $380,228 | $1,880 |
+| 100% | $554,800 | $555,260 | -$460 |
+
+The policy breaks even at a 3.6% retention rate. At $20 per contact, almost every customer is worth contacting, and this threshold flags 74% of them. Most of the dollar figure therefore comes from the assumptions, not from the model. The model's ranking would matter more with a higher contact cost or limited outreach capacity.
+
+### Corrections to earlier results
+
+Earlier versions of this README reported $555K net value, a 0.006 gap and 0.880 tree-model CV AUC. Those came from three problems, now fixed:
+
+- **Threshold:** it was tuned on test labels.
+- **Net value:** it assumed every contacted churner stays.
+- **SMOTE:** it ran before cross-validation, which inflated tree-model CV AUC by about 0.04. This also produced the false conclusion that XGBoost overfit by 0.044.
+
+### Latency
+
+`POST /predict` takes **2.2 ms p50 and 2.4 ms p99**, measured by `scripts/measure_latency.py` with 2,000 sequential requests to one uvicorn worker over localhost on an Apple M5 laptop. This is single-request service time, not latency under concurrent load or on server hardware. `predict_proba` accounts for 0.013 ms of it; pandas feature engineering and preprocessing take most of the rest.
 
 ---
 
@@ -49,7 +80,7 @@ An end-to-end ML system that predicts customer churn using **cost-sensitive clas
 ## Project Structure
 
 ```
-churn-predictor/
+churn-prediction-Model/
 ├── .github/workflows/ci.yml       # 6-stage CI: lint → test → train → API → Docker → Frontend
 ├── configs/config.yaml            # All hyperparameters, cost matrix, paths
 ├── data/
@@ -74,9 +105,10 @@ churn-predictor/
 │   ├── Dockerfile                 # nginx production build
 │   └── package.json
 ├── tests/
-│   ├── test_pipeline.py           # 16 tests: ingestion, features, threshold, config
+│   ├── test_pipeline.py           # 26 tests: ingestion, features, threshold, leakage, value, config
 │   ├── test_api.py                # 27 tests: all 5 API endpoints
 │   └── test_monitor.py            # 15 tests: PSI + prediction drift
+├── scripts/measure_latency.py     # /predict latency benchmark
 ├── train_pipeline.py              # Master script: runs full pipeline end-to-end
 ├── MODEL_CARD.md                  # Mitchell et al. (2019) framework
 ├── Dockerfile                     # API container
@@ -90,12 +122,12 @@ churn-predictor/
 ### 1. Install & train
 
 ```bash
-git clone https://github.com/your-username/churn-predictor
-cd churn-predictor
+git clone https://github.com/10padmapriya/churn-prediction-Model
+cd churn-prediction-Model
 
 pip install -r requirements.txt
 
-# Downloads dataset, trains 3 models, writes optimal threshold to config
+# Trains 3 models on data/raw/telco_churn.csv, writes the chosen threshold to config
 python train_pipeline.py
 ```
 
@@ -127,7 +159,7 @@ docker-compose up --build
 ### 5. Run tests
 
 ```bash
-pytest tests/ -v                  # 58 tests
+pytest tests/ -v                  # 68 tests
 ```
 
 ---
@@ -147,7 +179,7 @@ curl -X POST http://localhost:8000/predict \
   "churn_probability": 0.8821,
   "churn_prediction": true,
   "risk_tier": "High",
-  "threshold_used": 0.1304,
+  "threshold_used": 0.110127,
   "estimated_clv_at_risk": 1376.08
 }
 ```
@@ -175,16 +207,23 @@ Default classifiers use threshold=0.5 (optimises accuracy). This project minimis
 Total cost = (FN × $500) + (FP × $20)
 ```
 
-Optimal threshold: **0.13**, found by grid search over [0.05, 0.90]. This shifts recall from 80% → 99% (vs. the default 0.5 threshold).
+The threshold is **0.11**, found by grid search over [0.10, 0.90] on out-of-fold predictions from the training set. On the test set, this moves recall from 80% at the default 0.5 threshold to 99%, and precision to 35%. `evaluate_model` requires a threshold argument, and `tests/test_pipeline.py` checks that inverting the test labels changes neither the threshold nor the selected model.
+
+The unconstrained out-of-fold optimum for Logistic Regression is about 0.08, below the grid's floor. The grid was left unchanged so that it wasn't adjusted after seeing test results.
 
 ### No-leakage feature engineering
 `ChurnFeatureEngineer` is a proper sklearn transformer. It's fit exclusively on training data and **persisted to `data/processed/engineer.joblib`**. The API loads this artifact — it does not refit on single-customer inputs (which would make `is_high_value` always 0).
 
-### SMOTE: train only, never test
-Applied with `sampling_strategy=0.5` (not full resampling to avoid overfit). Test set is never touched.
+### SMOTE: inside each CV fold
+SMOTE is the first step of an `imblearn` pipeline with `sampling_strategy=0.5`, so it refits on the training part of each fold. Validation folds and the test set contain only real customers.
+
+The scaler and encoder are fit once on the full training set before CV. Refitting them inside each fold changed CV AUC by at most 0.0002 in a one-off check.
+
+### Probabilities are for ranking
+SMOTE and class weighting inflate the scores: mean prediction on the test set is 41% against 27% actual churn. `estimated_clv_at_risk` in the API multiplies that score by CLV, so it is overstated until the model is recalibrated.
 
 ### Threshold written to config after training
-`train_pipeline.py` writes the optimal threshold back to `configs/config.yaml`. The API reads from there. Single source of truth.
+`train_pipeline.py` writes the chosen threshold back to `configs/config.yaml`. The API reads from there. Single source of truth.
 
 ---
 

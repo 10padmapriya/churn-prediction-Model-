@@ -1,0 +1,51 @@
+{
+  "machine": "Darwin arm64",
+  "python": "3.12.14",
+  "setup": "1 uvicorn worker, localhost, sequential keep-alive requests",
+  "warmup_requests_discarded": 200,
+  "http_predict": {
+    "n": 2000,
+    "mean_ms": 2.203,
+    "p50_ms": 2.183,
+    "p95_ms": 2.293,
+    "p99_ms": 2.372
+  },
+  "in_process_stages": {
+    "build_dataframe": {
+      "n": 2000,
+      "mean_ms": 0.128,
+      "p50_ms": 0.127,
+      "p95_ms": 0.14,
+      "p99_ms": 0.16
+    },
+    "feature_engineering": {
+      "n": 2000,
+      "mean_ms": 0.625,
+      "p50_ms": 0.62,
+      "p95_ms": 0.666,
+      "p99_ms": 0.697
+    },
+    "preprocessing": {
+      "n": 2000,
+      "mean_ms": 0.857,
+      "p50_ms": 0.847,
+      "p95_ms": 0.915,
+      "p99_ms": 0.947
+    },
+    "model_predict_proba_only": {
+      "n": 2000,
+      "mean_ms": 0.013,
+      "p50_ms": 0.013,
+      "p95_ms": 0.014,
+      "p99_ms": 0.018
+    },
+    "full_inference_no_http": {
+      "n": 2000,
+      "mean_ms": 1.723,
+      "p50_ms": 1.711,
+      "p95_ms": 1.8,
+      "p99_ms": 1.842
+    },
+    "model_class": "LogisticRegression"
+  }
+}
