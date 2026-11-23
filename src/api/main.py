@@ -161,9 +161,10 @@ def preprocess_input(df: pd.DataFrame) -> np.ndarray:
 
 
 def risk_tier(prob: float) -> str:
-    if prob < 0.35:
+    cutoffs = app_state["config"]["business"]["risk_tier_cutoffs"]
+    if prob < cutoffs["low"]:
         return "Low"
-    elif prob < 0.65:
+    elif prob < cutoffs["high"]:
         return "Medium"
     return "High"
 
@@ -270,9 +271,17 @@ async def explain(customer: CustomerFeatures):
 
         prob = float(model.predict_proba(X)[0, 1])
 
-        # Build explainer with single sample as background (lightweight)
-        explainer = get_explainer(model, X)
-        explanation = explain_single_customer(explainer, X[0], feature_names, prob)
+        # Compare against average training customers. Using this customer as the
+        # background would make every LinearExplainer value zero.
+        explainer = get_explainer(model, model.background)
+        explanation = explain_single_customer(
+            explainer,
+            X[0],
+            feature_names,
+            prob,
+            slope=model.slope,
+            intercept=model.intercept,
+        )
 
         return ExplainResponse(
             churn_probability=round(prob, 4),

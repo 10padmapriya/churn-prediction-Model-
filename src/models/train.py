@@ -1,9 +1,9 @@
 """
 src/models/train.py
 
-Train multiple models, optimize decision threshold for business cost matrix on
-out-of-fold predictions, evaluate once on the test set, and save the best model +
-preprocessor.
+Train multiple models, calibrate them and optimize the decision threshold for the
+business cost matrix on out-of-fold predictions, evaluate once on the test set, and
+save the best model + preprocessor.
 """
 
 import logging
@@ -18,6 +18,7 @@ from sklearn.base import clone
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     average_precision_score,
+    brier_score_loss,
     confusion_matrix,
     precision_recall_curve,
     roc_auc_score,
@@ -26,10 +27,17 @@ from sklearn.metrics import (
 from sklearn.model_selection import StratifiedKFold
 from xgboost import XGBClassifier
 
+from src.models.calibration import CalibratedModel, fit_platt, platt_transform
+
 logger = logging.getLogger(__name__)
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s"
 )
+
+
+# Calibrated optima sit near cost_fp / (cost_fp + cost_fn), about 0.04 at $20 / $500,
+# so the grid has to reach well below that and be fine enough to resolve it.
+THRESHOLD_GRID = np.linspace(0.01, 0.90, 891)
 
 
 # ─────────────────────────────────────────────
@@ -48,14 +56,13 @@ def optimize_threshold(
     This is the key insight that separates ML engineers from data analysts:
     default threshold of 0.5 optimizes accuracy, not business outcomes.
     """
-    thresholds = np.linspace(0.1, 0.9, 80)
-    costs = []
-
-    for t in thresholds:
-        y_pred = (y_prob >= t).astype(int)
-        _tn, fp, fn, _tp = confusion_matrix(y_true, y_pred).ravel()
-        total_cost = (fn * cost_fn) + (fp * cost_fp)
-        costs.append(total_cost)
+    y_true = np.asarray(y_true)
+    thresholds = THRESHOLD_GRID
+    costs = [
+        ((y_prob < t) & (y_true == 1)).sum() * cost_fn
+        + ((y_prob >= t) & (y_true == 0)).sum() * cost_fp
+        for t in thresholds
+    ]
 
     best_idx = np.argmin(costs)
     best_threshold = thresholds[best_idx]
@@ -136,6 +143,83 @@ def retention_sensitivity(tp: int, fp: int, fn: int, tn: int, config: dict) -> d
     return {"break_even_retention_rate": break_even, "rates": rows}
 
 
+def capacity_targeting(y_true, y_prob, config: dict) -> list[dict]:
+    """
+    Results of contacting only the highest-scored share of customers.
+
+    Each row compares the model with random targeting of the same number of
+    customers, whose expected precision is the base churn rate. Ranking uses only
+    the scores; the labels are used only to count outcomes.
+    """
+    y_true = np.asarray(y_true)
+    n = len(y_true)
+    churners = int(y_true.sum())
+    base_rate = churners / n
+    ranked = y_true[np.argsort(-np.asarray(y_prob), kind="stable")]
+
+    rows = []
+    for share in config["business"]["targeting_shares"]:
+        if not 0 < share <= 1:
+            raise ValueError(f"targeting share must be in (0, 1], got {share}")
+        # The small offset stops float error dropping a customer (0.29 * 100 < 29)
+        k = max(1, int(share * n + 1e-9))
+        tp = int(ranked[:k].sum())
+        random_tp = base_rate * k
+        net = business_value(tp, k - tp, config)["net_value_usd"]
+        random_net = business_value(random_tp, k - random_tp, config)["net_value_usd"]
+        rows.append(
+            {
+                "share": share,
+                "contacted": k,
+                "churners_caught": tp,
+                "recall": tp / churners,
+                "precision": tp / k,
+                "lift": (tp / k) / base_rate,
+                "net_value_usd": net,
+                "random_recall": k / n,
+                "random_precision": base_rate,
+                "random_net_value_usd": random_net,
+                "value_over_random_usd": net - random_net,
+            }
+        )
+    return rows
+
+
+# ─────────────────────────────────────────────
+# Calibration and risk tiers
+# ─────────────────────────────────────────────
+
+
+def calibration_report(y_true, raw_prob, calibrated_prob) -> dict:
+    """Brier score and mean prediction vs. actual churn, before and after."""
+    return {
+        "actual_churn_rate": float(np.mean(y_true)),
+        "mean_prediction_before": float(np.mean(raw_prob)),
+        "mean_prediction_after": float(np.mean(calibrated_prob)),
+        "brier_before": float(brier_score_loss(y_true, raw_prob)),
+        "brier_after": float(brier_score_loss(y_true, calibrated_prob)),
+    }
+
+
+def risk_tier_summary(y_true, y_prob, config: dict) -> dict:
+    """Share of customers and observed churn in each API risk tier."""
+    y_true, y_prob = np.asarray(y_true), np.asarray(y_prob)
+    cutoffs = config["business"]["risk_tier_cutoffs"]
+    masks = {
+        "Low": y_prob < cutoffs["low"],
+        "Medium": (y_prob >= cutoffs["low"]) & (y_prob < cutoffs["high"]),
+        "High": y_prob >= cutoffs["high"],
+    }
+    return {
+        tier: {
+            "share": float(mask.mean()),
+            "mean_prediction": float(y_prob[mask].mean()) if mask.any() else None,
+            "observed_churn": float(y_true[mask].mean()) if mask.any() else None,
+        }
+        for tier, mask in masks.items()
+    }
+
+
 # ─────────────────────────────────────────────
 # Full evaluation report
 # ─────────────────────────────────────────────
@@ -162,6 +246,17 @@ def evaluate_model(model, X_test, y_test, threshold: float, config: dict) -> dic
     actual_churners = y_test.sum()
     value = business_value(tp, fp, config)
 
+    calibration = {}
+    if isinstance(model, CalibratedModel):
+        raw_prob = model.base_model.predict_proba(X_test)[:, 1]
+        calibration = {
+            "calibration": {
+                "slope": model.slope,
+                "intercept": model.intercept,
+                **calibration_report(y_test, raw_prob, y_prob),
+            }
+        }
+
     return {
         # Standard ML metrics
         "roc_auc": float(roc_auc_score(y_test, y_prob)),
@@ -185,6 +280,9 @@ def evaluate_model(model, X_test, y_test, threshold: float, config: dict) -> dic
         "retention_success_rate": config["business"]["retention_success_rate"],
         **value,
         "retention_sensitivity": retention_sensitivity(tp, fp, fn, tn, config),
+        "capacity_targeting": capacity_targeting(y_test, y_prob, config),
+        "risk_tiers": risk_tier_summary(y_test, y_prob, config),
+        **calibration,
         # Curves (for dashboard plotting)
         "roc_curve": roc_curve(y_test, y_prob),
         "pr_curve": precision_recall_curve(y_test, y_prob),
@@ -243,7 +341,7 @@ def train_all_models(
     """
     Train all models and return the best one + all results.
 
-    The threshold and the model choice both come from out-of-fold predictions
+    The calibrator, threshold and model choice all come from out-of-fold predictions
     on the training set. The test set is only scored afterwards, once per model.
     """
     models = get_models(config)
@@ -264,18 +362,27 @@ def train_all_models(
         cv_auc_std = float(np.std(fold_aucs))
         logger.info(f"  CV AUC: {cv_auc_mean:.4f} ± {cv_auc_std:.4f}")
 
-        threshold, _ = optimize_threshold(y_train, oof_prob, cost_fn, cost_fp)
+        slope, intercept = fit_platt(y_train, oof_prob)
+        oof_calibrated = platt_transform(oof_prob, slope, intercept)
+        threshold, _ = optimize_threshold(y_train, oof_calibrated, cost_fn, cost_fp)
 
         # Final fit on the full training set; SMOTE resamples inside fit only.
-        # The bare classifier is what the API and SHAP explainer load.
+        # SHAP explains the classifier inside the saved CalibratedModel.
         pipeline.fit(X_train, np.asarray(y_train))
-        fitted[name] = pipeline.named_steps["clf"]
+        fitted[name] = CalibratedModel(
+            pipeline.named_steps["clf"],
+            slope,
+            intercept,
+            background=np.mean(X_train, axis=0, keepdims=True),
+        )
 
         # Evaluate on held-out test set (no SMOTE applied here)
         metrics = evaluate_model(fitted[name], X_test, y_test, threshold, config)
         metrics["cv_auc_mean"] = cv_auc_mean
         metrics["cv_auc_std"] = cv_auc_std
         metrics["cv_test_auc_gap"] = cv_auc_mean - metrics["roc_auc"]
+        metrics["analytic_threshold"] = cost_fp / (cost_fp + cost_fn)
+        metrics["risk_tiers_oof"] = risk_tier_summary(y_train, oof_calibrated, config)
         results[name] = metrics
 
         logger.info(

@@ -126,6 +126,34 @@ def main():
             f"model ${row['net_value_usd']:>10,.0f} | "
             f"contact everyone ${row['contact_all_net_value_usd']:>10,.0f}"
         )
+    calibration = best["calibration"]
+    logger.info("Calibration on the test set (fit on training data only):")
+    logger.info(
+        f"  Actual churn rate : {calibration['actual_churn_rate']:.1%} | "
+        f"mean prediction {calibration['mean_prediction_before']:.1%} -> "
+        f"{calibration['mean_prediction_after']:.1%}"
+    )
+    logger.info(
+        f"  Brier score       : {calibration['brier_before']:.4f} -> "
+        f"{calibration['brier_after']:.4f}"
+    )
+    logger.info("Risk tiers on the test set:")
+    for tier, row in best["risk_tiers"].items():
+        logger.info(
+            f"  {tier:<6}: {row['share']:>6.1%} of customers | "
+            f"observed churn {row['observed_churn']:>6.1%}"
+        )
+    logger.info(
+        f"Capacity-limited targeting on the test set, at "
+        f"{best['retention_success_rate']:.0%} retention:"
+    )
+    for row in best["capacity_targeting"]:
+        logger.info(
+            f"  top {row['share']:>4.0%} ({row['contacted']:>4} customers): "
+            f"recall {row['recall']:>6.1%} | precision {row['precision']:>6.1%} | "
+            f"lift {row['lift']:.2f} | net ${row['net_value_usd']:>8,.0f} | "
+            f"random ${row['random_net_value_usd']:>8,.0f}"
+        )
     logger.info("=" * 60)
 
 

@@ -8,6 +8,7 @@ Run with: pytest tests/test_api.py -v
 """
 
 import io
+import math
 import sys
 from pathlib import Path
 
@@ -189,6 +190,40 @@ class TestExplain:
             "churn_probability"
         ]
         assert abs(prob_predict - prob_explain) < 1e-4
+
+    def test_explain_values_are_not_all_zero(self, client):
+        """A customer used as their own SHAP background explains nothing."""
+        d = client.post("/explain", json=VALID_CUSTOMER).json()
+        assert any(driver["abs_shap"] > 0 for driver in d["top_drivers"])
+
+    def test_explain_uses_the_calibrated_scale(self, client):
+        """A high-risk customer sits above an average one, on calibrated log-odds."""
+        d = client.post("/explain", json=VALID_CUSTOMER).json()
+        prob = d["churn_probability"]
+        assert math.log(prob / (1 - prob)) > d["base_value"]
+        assert d["base_value"] < 0
+
+
+class TestCalibratedArtifact:
+    def test_saved_model_is_calibrated(self):
+        from src.api.main import load_artifacts
+        from src.models.calibration import CalibratedModel
+
+        assert isinstance(load_artifacts()["model"], CalibratedModel)
+
+    def test_metrics_report_calibration_and_targeting(self, client):
+        d = client.get("/model/performance").json()
+        best = d["models"][d["best_model"]]
+        cal = best["calibration"]
+        assert cal["brier_after"] < cal["brier_before"]
+        assert abs(cal["mean_prediction_after"] - cal["actual_churn_rate"]) < abs(
+            cal["mean_prediction_before"] - cal["actual_churn_rate"]
+        )
+        rows = best["capacity_targeting"]
+        assert [r["share"] for r in rows] == [0.1, 0.2, 0.3, 0.5]
+        for row in rows:
+            assert row["lift"] > 1
+            assert row["net_value_usd"] > row["random_net_value_usd"]
 
 
 # ── Model performance endpoint ────────────────────────────────────

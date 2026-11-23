@@ -11,7 +11,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.special import logit
 from sklearn.datasets import make_classification
+from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import StratifiedKFold
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -19,13 +21,18 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from src.data.ingestion import clean_data, load_config, validate_data
 from src.features.engineering import ChurnFeatureEngineer, prepare_features
 from src.models import train as train_module
+from src.models.calibration import CalibratedModel, fit_platt, platt_transform
+from src.models.explain import explain_single_customer, get_explainer
 from src.models.train import (
     build_pipeline,
     business_value,
+    calibration_report,
+    capacity_targeting,
     evaluate_model,
     optimize_threshold,
     out_of_fold_predictions,
     retention_sensitivity,
+    risk_tier_summary,
     train_all_models,
 )
 
@@ -170,6 +177,11 @@ class TestNoTestSetLeakage:
         assert best == best_flip
         for name in results:
             assert results[name]["threshold"] == results_flip[name]["threshold"]
+            for param in ("slope", "intercept"):
+                assert (
+                    results[name]["calibration"][param]
+                    == results_flip[name]["calibration"][param]
+                )
             assert results[name]["cv_auc_mean"] == results_flip[name]["cv_auc_mean"]
             # The flip did reach the evaluation, so the checks above have teeth
             assert results[name]["roc_auc"] != results_flip[name]["roc_auc"]
@@ -260,6 +272,188 @@ class TestBusinessValue:
         assert row["contact_all_net_value_usd"] == expected["net_value_usd"]
 
 
+class TestCapacityTargeting:
+    """Ten customers, four churners, with scores that rank them known ways."""
+
+    y = np.array([1, 1, 0, 1, 0, 0, 1, 0, 0, 0])
+    p = np.linspace(0.95, 0.05, 10)
+
+    @pytest.fixture
+    def targeting_config(self, config):
+        config["business"].update(
+            avg_monthly_revenue=100,
+            avg_clv_months=10,
+            cost_false_positive=20,
+            retention_success_rate=0.5,
+            targeting_shares=[0.2, 0.5, 1.0],
+        )
+        return config
+
+    def test_counts_rates_and_lift(self, targeting_config):
+        top_20, top_50, _ = capacity_targeting(self.y, self.p, targeting_config)
+        assert (top_20["contacted"], top_20["churners_caught"]) == (2, 2)
+        assert top_20["recall"] == 0.5
+        assert top_20["precision"] == 1.0
+        assert top_20["lift"] == pytest.approx(2.5)
+        assert (top_50["contacted"], top_50["churners_caught"]) == (5, 3)
+        assert top_50["precision"] == 0.6
+
+    def test_net_value_against_random(self, targeting_config):
+        top_20 = capacity_targeting(self.y, self.p, targeting_config)[0]
+        # 2 churners * 50% * $1,000 CLV, less 2 contacts at $20
+        assert top_20["net_value_usd"] == 960
+        # Random targeting of 2 customers expects 0.8 churners
+        assert top_20["random_net_value_usd"] == pytest.approx(360)
+        assert top_20["value_over_random_usd"] == pytest.approx(600)
+        assert top_20["random_recall"] == 0.2
+        assert top_20["random_precision"] == 0.4
+
+    def test_contacting_everyone_matches_random(self, targeting_config):
+        everyone = capacity_targeting(self.y, self.p, targeting_config)[-1]
+        assert everyone["recall"] == 1.0
+        assert everyone["lift"] == pytest.approx(1.0)
+        assert everyone["value_over_random_usd"] == pytest.approx(0)
+
+    def test_order_of_input_rows_does_not_matter(self, targeting_config):
+        order = np.random.default_rng(0).permutation(10)
+        assert capacity_targeting(
+            self.y[order], self.p[order], targeting_config
+        ) == capacity_targeting(self.y, self.p, targeting_config)
+
+    def test_float_error_does_not_drop_a_customer(self, targeting_config):
+        targeting_config["business"]["targeting_shares"] = [0.29]
+        y = np.zeros(100, dtype=int)
+        y[:10] = 1
+        row = capacity_targeting(y, -np.arange(100.0), targeting_config)[0]
+        assert row["contacted"] == 29
+
+    @pytest.mark.parametrize("share", [0, -0.1, 1.5])
+    def test_rejects_invalid_shares(self, targeting_config, share):
+        targeting_config["business"]["targeting_shares"] = [share]
+        with pytest.raises(ValueError):
+            capacity_targeting(self.y, self.p, targeting_config)
+
+    def test_shares_come_from_config(self, split_data, fast_config):
+        fast_config["business"]["targeting_shares"] = [0.25, 0.75]
+        X_train, y_train, X_test, y_test = split_data
+        _, best, results = train_all_models(
+            X_train, y_train, X_test, y_test, fast_config, []
+        )
+        rows = results[best]["capacity_targeting"]
+        assert [row["share"] for row in rows] == [0.25, 0.75]
+
+
+class TestCalibration:
+    @pytest.fixture
+    def inflated(self):
+        """Scores whose log-odds are shifted up by one, as class balancing does."""
+        rng = np.random.default_rng(0)
+        true_prob = rng.beta(1, 3, 20000)
+        y = rng.binomial(1, true_prob)
+        return y, true_prob, platt_transform(true_prob, 1.0, 1.0)
+
+    def test_recovers_a_known_distortion(self, inflated):
+        y, _, raw = inflated
+        slope, intercept = fit_platt(y, raw)
+        assert slope == pytest.approx(1.0, abs=0.05)
+        assert intercept == pytest.approx(-1.0, abs=0.05)
+
+    def test_improves_brier_and_mean_prediction(self, inflated):
+        y, _, raw = inflated
+        calibrated = platt_transform(raw, *fit_platt(y, raw))
+        report = calibration_report(y, raw, calibrated)
+        assert report["brier_after"] < report["brier_before"]
+        assert report["mean_prediction_after"] == pytest.approx(y.mean(), abs=0.002)
+        assert report["mean_prediction_before"] > y.mean() + 0.1
+
+    def test_preserves_ranking(self, inflated):
+        y, _, raw = inflated
+        calibrated = platt_transform(raw, *fit_platt(y, raw))
+        assert np.array_equal(np.argsort(raw), np.argsort(calibrated))
+
+    def test_saved_model_calibrates_but_keeps_auc(self, split_data, fast_config):
+        X_train, y_train, X_test, y_test = split_data
+        model, _, _ = train_all_models(
+            X_train, y_train, X_test, y_test, fast_config, []
+        )
+        assert isinstance(model, CalibratedModel)
+        raw = model.base_model.predict_proba(X_test)[:, 1]
+        calibrated = model.predict_proba(X_test)
+        np.testing.assert_allclose(calibrated.sum(axis=1), 1)
+        assert not np.allclose(raw, calibrated[:, 1])
+        assert roc_auc_score(y_test, raw) == pytest.approx(
+            roc_auc_score(y_test, calibrated[:, 1])
+        )
+
+    def test_threshold_is_on_the_calibrated_scale(
+        self, split_data, fast_config, monkeypatch
+    ):
+        X_train, y_train, X_test, y_test = split_data
+        seen = []
+        real = train_module.optimize_threshold
+
+        def spy(y_true, y_prob, cost_fn, cost_fp):
+            seen.append(np.asarray(y_prob))
+            return real(y_true, y_prob, cost_fn, cost_fp)
+
+        monkeypatch.setattr(train_module, "optimize_threshold", spy)
+        train_all_models(X_train, y_train, X_test, y_test, fast_config, [])
+        for y_prob in seen:
+            assert y_prob.mean() == pytest.approx(y_train.mean(), abs=0.005)
+
+    def test_threshold_grid_reaches_the_cost_optimum(self, config):
+        """The grid floor must not bind at the analytic optimum for these costs."""
+        business = config["business"]
+        analytic = business["cost_false_positive"] / (
+            business["cost_false_positive"] + business["cost_false_negative"]
+        )
+        assert train_module.THRESHOLD_GRID.min() < analytic
+
+    def test_risk_tiers_partition_customers(self, config):
+        config["business"]["risk_tier_cutoffs"] = {"low": 0.35, "high": 0.65}
+        y = np.array([0, 0, 1, 1])
+        p = np.array([0.1, 0.34, 0.35, 0.65])
+        tiers = risk_tier_summary(y, p, config)
+        assert [tiers[t]["share"] for t in ("Low", "Medium", "High")] == [
+            0.5,
+            0.25,
+            0.25,
+        ]
+        assert tiers["Low"]["observed_churn"] == 0
+        assert tiers["High"]["observed_churn"] == 1
+
+
+class TestShapOnCalibratedModel:
+    @pytest.mark.parametrize("name", ["LogisticRegression", "XGBoost", "LightGBM"])
+    def test_explanation_adds_up_to_calibrated_log_odds(
+        self, split_data, fast_config, name
+    ):
+        X_train, y_train, X_test, _ = split_data
+        base = build_pipeline(train_module.get_models(fast_config)[name], fast_config)
+        base.fit(X_train, y_train)
+        model = CalibratedModel(
+            base.named_steps["clf"],
+            0.8,
+            -0.5,
+            background=X_train.mean(axis=0, keepdims=True),
+        )
+        names = [f"f{i}" for i in range(X_train.shape[1])]
+        prob = model.predict_proba(X_test[:1])[0, 1]
+        explanation = explain_single_customer(
+            get_explainer(model, model.background),
+            X_test[0],
+            names,
+            prob,
+            slope=model.slope,
+            intercept=model.intercept,
+        )
+        total = explanation["base_value"] + sum(
+            driver["raw_shap"] for driver in explanation["top_drivers"]
+        )
+        assert total == pytest.approx(logit(prob), abs=1e-3)
+        assert any(driver["abs_shap"] > 0 for driver in explanation["top_drivers"])
+
+
 # ── Config tests ──────────────────────────────────────────────────
 
 
@@ -278,6 +472,10 @@ class TestConfig:
 
     def test_retention_rate_is_an_explicit_probability(self, config):
         assert 0 < config["business"]["retention_success_rate"] <= 1
+
+    def test_targeting_shares_are_defined(self, config):
+        shares = config["business"]["targeting_shares"]
+        assert shares and all(0 < share <= 1 for share in shares)
 
     def test_data_paths_defined(self, config):
         assert "raw_path" in config["data"]

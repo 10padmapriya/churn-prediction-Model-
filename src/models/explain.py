@@ -13,6 +13,8 @@ import numpy as np
 import pandas as pd
 import shap
 
+from src.models.calibration import CalibratedModel
+
 warnings.filterwarnings("ignore")
 logger = logging.getLogger(__name__)
 
@@ -21,8 +23,12 @@ def get_explainer(model, X_background: np.ndarray):
     """
     Build a SHAP explainer appropriate for the model type.
     - Tree models (XGBoost, LightGBM): fast TreeExplainer
-    - Others: KernelExplainer (slower, model-agnostic)
+    - Others: LinearExplainer, relative to the mean of X_background
+
+    A CalibratedModel is unwrapped: SHAP explains the classifier's log-odds.
     """
+    if isinstance(model, CalibratedModel):
+        model = model.base_model
     model_type = type(model).__name__
 
     if model_type in ("XGBClassifier", "LGBMClassifier", "RandomForestClassifier"):
@@ -75,14 +81,20 @@ def explain_single_customer(
     X_customer: np.ndarray,
     feature_names: list[str],
     baseline_prob: float,
+    slope: float = 1.0,
+    intercept: float = 0.0,
 ) -> dict:
     """
     Returns a waterfall-style explanation for ONE customer.
     Used by the API /explain endpoint to power the dashboard.
 
+    slope and intercept are the Platt parameters. Platt scaling is linear in
+    log-odds, so applying them keeps the explanation exact: base_value plus all
+    SHAP values equals the log-odds of the calibrated probability.
+
     Returns:
         {
-          "base_value": float,         # avg model output
+          "base_value": float,         # avg model output, in log-odds
           "prediction_prob": float,    # this customer's churn probability
           "features": [
             {"feature": str, "value": float, "shap_value": float},
@@ -93,7 +105,7 @@ def explain_single_customer(
     shap_vals = explainer.shap_values(X_customer.reshape(1, -1))
     if isinstance(shap_vals, list):
         shap_vals = shap_vals[1]
-    shap_vals = shap_vals[0]
+    shap_vals = slope * shap_vals[0]
 
     features = [
         {
@@ -108,12 +120,10 @@ def explain_single_customer(
     # Sort by absolute impact
     features.sort(key=lambda x: x["abs_shap"], reverse=True)
 
-    base_value = float(explainer.expected_value)
-    if isinstance(base_value, (list, np.ndarray)):
-        base_value = float(base_value[1])
+    base_value = np.ravel(explainer.expected_value)[-1]
 
     return {
-        "base_value": base_value,
+        "base_value": float(slope * base_value + intercept),
         "prediction_prob": float(baseline_prob),
         "top_drivers": features[:10],  # top 10 for the waterfall chart
     }
